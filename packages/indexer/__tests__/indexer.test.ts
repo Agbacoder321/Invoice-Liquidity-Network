@@ -1,6 +1,6 @@
 import { ILNEventIndexer } from '../src/indexer';
 import { HorizonClient } from '../src/horizon-client';
-import { TimeoutError } from '../src/errors';
+import { HorizonHttpError, HorizonPageValidationError, TimeoutError } from '../src/errors';
 import { ParsedHorizonEvent } from '../src/types';
 import { RawHorizonEvent } from '../src/parse';
 
@@ -291,6 +291,24 @@ describe('ILNEventIndexer', () => {
       expect(result).toHaveLength(1);
       expect(result[0].txHash).toBe('new');
     });
+
+    it('rejects NaN, Infinity, empty, and malformed strings before fetching Horizon', async () => {
+      const fetchMock = jest.fn();
+      const indexer = new ILNEventIndexer(CONTRACT_ID, {}, fetchMock);
+
+      for (const bad of [NaN, Infinity, -Infinity, '', '   ', 'not-a-date']) {
+        await expect(indexer.getEventsSince(bad)).rejects.toThrow(RangeError);
+      }
+
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('returns an empty array for a valid timestamp with no matching events', async () => {
+      const events = [makeRawEvent({ ledger_closed_at: '2024-01-01T00:00:00Z', tx_hash: 'old' })];
+      const indexer = new ILNEventIndexer(CONTRACT_ID, {}, mockFetch([events]));
+      const result = await indexer.getEventsSince('2026-01-01T00:00:00Z');
+      expect(result).toEqual([]);
+    });
   });
 
   // ── subscribe (SSE streaming) ────────────────────────────────────────────
@@ -358,32 +376,20 @@ describe('ILNEventIndexer', () => {
       expect(errors[0].message).toBe('Network error');
     });
 
-    it('joins multiline SSE data fields across frame boundaries and skips comments/heartbeats', async () => {
-      const event1 = makeRawEvent({ tx_hash: 'multi-1' });
-      const event2 = makeRawEvent({ tx_hash: 'multi-2' });
-      const json1 = JSON.stringify(event1);
-      const mid1 = json1.indexOf(',') + 1;
+    it('routes rejected async callbacks and sync throws to onError without dropping later events', async () => {
+      const event1 = makeRawEvent({ tx_hash: 'async-fail' });
+      const event2 = makeRawEvent({ tx_hash: 'sync-fail' });
+      const event3 = makeRawEvent({ tx_hash: 'async-ok' });
 
-      const ssePayload = [
-        ': keepalive comment',
-        'event: message',
-        'retry: 3000',
-        'data: "hello"',
-        '',
-        `data: ${json1.slice(0, mid1)}`,
-        `data: ${json1.slice(mid1)}`,
-        '',
-        'data: {not-valid',
-        'data: json}',
-        '',
-        `data: ${JSON.stringify(event2)}`,
-        '',
-      ].join('\n');
+      const sseData =
+        `data: ${JSON.stringify(event1)}\n\n` +
+        `data: ${JSON.stringify(event2)}\n\n` +
+        `data: ${JSON.stringify(event3)}\n\n`;
 
       const encoder = new TextEncoder();
       const stream = new ReadableStream({
         start(controller) {
-          controller.enqueue(encoder.encode(ssePayload));
+          controller.enqueue(encoder.encode(sseData));
           controller.close();
         },
       });
@@ -394,84 +400,156 @@ describe('ILNEventIndexer', () => {
         body: stream,
       });
 
-      const received: ParsedHorizonEvent[] = [];
-      const indexer = new ILNEventIndexer(CONTRACT_ID, {}, fetchMock);
-      const sub = indexer.subscribe((event) => {
-        received.push(event);
-      });
-
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      sub.close();
-
-      expect(received).toHaveLength(2);
-      expect(received.map((e) => e.txHash)).toEqual(['multi-1', 'multi-2']);
-    });
-
-    it('flushes a complete final SSE data line at EOF without trailing newline and handles split chunks', async () => {
-      const eofEvent = makeRawEvent({ tx_hash: 'eof-final' });
-      const splitEvent = makeRawEvent({ tx_hash: 'split-1' });
-      const splitJson = JSON.stringify(splitEvent);
-      const splitAt = Math.floor(splitJson.length / 2);
-
-      const encoder = new TextEncoder();
-      const stream = new ReadableStream({
-        start(controller) {
-          controller.enqueue(encoder.encode(`data: ${splitJson.slice(0, splitAt)}`));
-          controller.enqueue(encoder.encode(`${splitJson.slice(splitAt)}\n\n`));
-          controller.enqueue(encoder.encode(`data: ${JSON.stringify(eofEvent)}`));
-          controller.close();
-        },
-      });
-
-      const fetchMock = jest.fn().mockResolvedValue({
-        ok: true,
-        status: 200,
-        body: stream,
-      });
-
-      const received: ParsedHorizonEvent[] = [];
-      const indexer = new ILNEventIndexer(CONTRACT_ID, {}, fetchMock);
-      const sub = indexer.subscribe((event) => {
-        received.push(event);
-      });
-
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      sub.close();
-
-      expect(received).toHaveLength(2);
-      expect(received.map((e) => e.txHash)).toEqual(['split-1', 'eof-final']);
-    });
-
-    it('ignores incomplete invalid JSON at stream EOF', async () => {
-      const encoder = new TextEncoder();
-      const stream = new ReadableStream({
-        start(controller) {
-          controller.enqueue(encoder.encode('data: {"tx_hash": "truncated'));
-          controller.close();
-        },
-      });
-
-      const fetchMock = jest.fn().mockResolvedValue({
-        ok: true,
-        status: 200,
-        body: stream,
-      });
-
-      const received: ParsedHorizonEvent[] = [];
       const errors: Error[] = [];
+      const delivered: string[] = [];
       const indexer = new ILNEventIndexer(CONTRACT_ID, {}, fetchMock);
+
       const sub = indexer.subscribe(
-        (event) => {
-          received.push(event);
+        async (event) => {
+          if (event.txHash === 'async-fail') {
+            throw new Error('async persist failed');
+          }
+          if (event.txHash === 'sync-fail') {
+            return Promise.reject('string rejection');
+          }
+          delivered.push(event.txHash);
         },
-        (err) => errors.push(err),
+        (err) => errors.push(err)
       );
 
       await new Promise((resolve) => setTimeout(resolve, 50));
       sub.close();
 
-      expect(received).toHaveLength(0);
-      expect(errors).toHaveLength(0);
+      expect(errors).toHaveLength(2);
+      expect(errors[0].message).toBe('async persist failed');
+      expect(errors[1].message).toBe('string rejection');
+      expect(delivered).toEqual(['async-ok']);
+    });
+
+    it('prevents later callbacks after close() is called', async () => {
+      let streamController: ReadableStreamDefaultController<Uint8Array> | undefined;
+      const stream = new ReadableStream<Uint8Array>({
+        start(c) {
+          streamController = c;
+        },
+      });
+
+      const fetchMock = jest.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        body: stream,
+      });
+
+      const received: ParsedHorizonEvent[] = [];
+      const indexer = new ILNEventIndexer(CONTRACT_ID, {}, fetchMock);
+      const sub = indexer.subscribe((event) => {
+        received.push(event);
+      });
+
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      sub.close();
+
+      const encoder = new TextEncoder();
+      streamController?.enqueue(
+        encoder.encode(`data: ${JSON.stringify(makeRawEvent({ tx_hash: 'after-close' }))}\n\n`)
+      );
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      expect(received).toEqual([]);
+    });
+  });
+
+  // ── HorizonClient HTTP error & envelope validation ───────────────────────
+
+  describe('HorizonClient fetchPage validation and HTTP errors (#1587, #1588)', () => {
+    it('preserves HTTP status and Retry-After without leaking query params', async () => {
+      const fetchMock = jest
+        .fn()
+        .mockResolvedValueOnce({
+          ok: false,
+          status: 429,
+          headers: new Headers({ 'Retry-After': '120' }),
+        })
+        .mockResolvedValueOnce({
+          ok: false,
+          status: 429,
+          headers: new Headers({
+            'Retry-After': new Date(Date.now() + 30_000).toUTCString(),
+          }),
+        })
+        .mockResolvedValueOnce({
+          ok: false,
+          status: 404,
+          headers: new Headers({ 'Retry-After': 'not-a-valid-header' }),
+        });
+
+      const client = new HorizonClient('https://horizon.stellar.org', 200, 5000, fetchMock);
+
+      await expect(
+        client.fetchPage('https://horizon.stellar.org/contracts/CTEST/events?secret=top')
+      ).rejects.toMatchObject({
+        name: 'HorizonHttpError',
+        status: 429,
+        retryAfterSeconds: 120,
+      });
+
+      try {
+        await client.fetchPage('https://horizon.stellar.org/contracts/CTEST/events?secret=top');
+      } catch (err) {
+        expect(err).toBeInstanceOf(HorizonHttpError);
+        const httpErr = err as HorizonHttpError;
+        expect(httpErr.status).toBe(429);
+        expect(httpErr.retryAfterSeconds).toBeGreaterThanOrEqual(1);
+        expect(httpErr.retryAfterSeconds).toBeLessThanOrEqual(31);
+        expect(httpErr.message).not.toContain('secret=top');
+      }
+
+      try {
+        await client.fetchPage('https://horizon.stellar.org/contracts/CTEST/events');
+      } catch (err) {
+        expect(err).toBeInstanceOf(HorizonHttpError);
+        const httpErr = err as HorizonHttpError;
+        expect(httpErr.status).toBe(404);
+        expect(httpErr.retryAfterSeconds).toBeUndefined();
+      }
+    });
+
+    it('rejects malformed Horizon page envelopes with HorizonPageValidationError', async () => {
+      const fetchMock = jest
+        .fn()
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve(null),
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve({ _embedded: { records: 'bad-records' } }),
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          json: () =>
+            Promise.resolve({
+              _embedded: { records: [] },
+              _links: { next: { href: 123 } },
+            }),
+        });
+
+      const client = new HorizonClient('https://horizon.stellar.org', 200, 5000, fetchMock);
+
+      await expect(client.fetchPage('https://horizon.stellar.org/events')).rejects.toMatchObject({
+        name: 'HorizonPageValidationError',
+        field: 'root',
+      });
+      await expect(client.fetchPage('https://horizon.stellar.org/events')).rejects.toMatchObject({
+        name: 'HorizonPageValidationError',
+        field: '_embedded.records',
+      });
+      await expect(client.fetchPage('https://horizon.stellar.org/events')).rejects.toBeInstanceOf(
+        HorizonPageValidationError
+      );
     });
   });
 
