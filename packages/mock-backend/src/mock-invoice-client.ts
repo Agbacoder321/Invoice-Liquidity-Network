@@ -63,6 +63,8 @@ export class MockInvoiceClient implements InvoiceClient {
     invoices?: Invoice[];
     /** Replace seed reputation with a custom map. */
     reputation?: Map<string, PayerScore>;
+    /** Internal shared store used by ILNMockBackend's composed clients. */
+    reputationStore?: Map<string, PayerScore>;
     /** Replace seed balances with a custom map. */
     balances?: Map<string, bigint>;
     /** Replace seed allowances with a custom map. */
@@ -74,7 +76,9 @@ export class MockInvoiceClient implements InvoiceClient {
   }) {
     const seedInvoices = options?.invoices ?? SEED_INVOICES;
     this.invoices = new Map(seedInvoices.map((inv) => [inv.id, { ...inv }]));
-    this.reputation = options?.reputation ?? new Map(SEED_REPUTATION);
+    this.reputation = options?.reputationStore ?? new Map(
+      [...(options?.reputation ?? SEED_REPUTATION)].map(([address, score]) => [address, { ...score }])
+    );
     this.balances = options?.balances ?? new Map(SEED_BALANCES);
     this.allowances = options?.allowances ?? new Map(SEED_ALLOWANCES);
     this.contractId = options?.contractId ?? 'MOCK_CONTRACT';
