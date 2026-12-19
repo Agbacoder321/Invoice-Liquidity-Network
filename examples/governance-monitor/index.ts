@@ -151,7 +151,7 @@ function formatTimestamp(ts: number): string {
   return new Date(ts * 1000).toUTCString();
 }
 
-function proposalUrl(contractId: string, id: string): string {
+function proposalUrl(contractId: string): string {
   return `https://stellar.expert/explorer/testnet/contract/${contractId}#events`;
 }
 
@@ -163,6 +163,7 @@ interface DiscordEmbed {
   color: number;
   fields: { name: string; value: string; inline?: boolean }[];
   timestamp?: string;
+  url?: string;
 }
 
 async function sendDiscordNotification(
@@ -207,6 +208,7 @@ async function notifyNewProposal(
     description:
       'A new proposal has been submitted to the ILN DAO governance.',
     color: 0x00bfff,
+    url: proposalUrl(config.contractId),
     fields: [
       { name: 'Proposal ID', value: `#${proposal.id}`, inline: true },
       { name: 'Action Type', value: formatActionType(proposal.actionType), inline: true },
@@ -244,6 +246,7 @@ async function notifyStatusChange(
     title: `📋 Proposal #${proposalId} Status: ${fromStatus} → ${toStatus}`,
     description: `Governance proposal #${proposalId} has transitioned to **${toStatus}**.`,
     color,
+    url: proposalUrl(config.contractId),
     fields: [
       { name: 'Proposal ID', value: `#${proposalId}`, inline: true },
       { name: 'Action', value: formatActionType(proposal.actionType), inline: true },

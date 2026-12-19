@@ -8,7 +8,9 @@
   "scripts": {
     "start": "ts-node index.ts",
     "dev": "ts-node index.ts --verbose",
-    "verify": "ts-node index.ts --verify"
+    "verify": "ts-node index.ts --verify",
+    "test": "vitest run",
+    "test:watch": "vitest"
   },
   "dependencies": {
     "@iln/sdk": "workspace:*",
@@ -16,7 +18,8 @@
   },
   "devDependencies": {
     "ts-node": "^10.9.2",
-    "typescript": "^5.9.3"
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.5"
   },
   "engines": {
     "node": ">=20"
