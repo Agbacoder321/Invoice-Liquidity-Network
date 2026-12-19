@@ -1,6 +1,7 @@
 import { MockInvoiceClient } from './mock-invoice-client.js';
 import { MockGovernanceClient } from './mock-governance-client.js';
 import { MockReputationClient } from './mock-reputation-client.js';
+import { SEED_REPUTATION } from './seed.js';
 
 import type {
   GovernanceClient,
@@ -58,13 +59,16 @@ export class ILNMockBackend {
   readonly governance: GovernanceClient;
 
   constructor(options: ILNMockBackendOptions = {}) {
+    const reputation = new Map(
+      [...(options.reputation ?? SEED_REPUTATION)].map(([address, score]) => [address, { ...score }])
+    );
     this.invoice = new MockInvoiceClient({
       invoices: options.invoices,
-      reputation: options.reputation,
+      reputationStore: reputation,
     });
 
     this.reputation = new MockReputationClient({
-      scores: options.reputation,
+      scores: reputation,
     });
 
     this.governance = new MockGovernanceClient({

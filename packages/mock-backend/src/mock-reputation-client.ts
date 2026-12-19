@@ -16,7 +16,9 @@ export class MockReputationClient implements ReputationClient {
   private readonly scores: Map<string, PayerScore>;
 
   constructor(options?: { scores?: Map<string, PayerScore> }) {
-    this.scores = options?.scores ?? new Map(SEED_REPUTATION);
+    this.scores = options?.scores ?? new Map(
+      [...SEED_REPUTATION].map(([address, score]) => [address, { ...score }])
+    );
   }
 
   async getPayerScore(payerAddress: string): Promise<PayerScore | null> {

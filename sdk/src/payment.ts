@@ -26,6 +26,8 @@ export interface PartialPaymentParams {
   /** Amount to pay in this installment (in smallest token units). */
   amount: bigint;
   tokenId: string;
+  /** Optional payer identity used by payment-history address filtering. */
+  address?: string;
   /** Optional memo to attach to the payment transaction. */
   memo?: string;
 }
@@ -34,6 +36,8 @@ export interface MultiTokenPaymentParams {
   invoiceId: bigint;
   /** Token amounts to combine for this payment. */
   tokens: TokenAmount[];
+  /** Optional payer identity used by payment-history address filtering. */
+  address?: string;
   /** Optional memo to attach to the payment transaction. */
   memo?: string;
 }
@@ -74,6 +78,8 @@ export interface PaymentRecord {
   completedAt?: string;
   failureReason?: string;
   memo?: string;
+  /** Payer identity when supplied at payment creation time. */
+  address?: string;
 }
 
 export interface PaymentVerificationResult {
@@ -129,6 +135,14 @@ export class PaymentProcessor {
   private readonly scheduledPayments: Map<string, ScheduledPayment> = new Map();
   private schedulerTimer?: ReturnType<typeof setInterval>;
 
+  private cloneRecord(record: PaymentRecord): PaymentRecord {
+    return { ...record, tokens: record.tokens.map((token) => ({ ...token })) };
+  }
+
+  private cloneScheduled(payment: ScheduledPayment): ScheduledPayment {
+    return { ...payment };
+  }
+
   constructor(client: PaymentClient) {
     this.client = client;
   }
@@ -140,7 +154,7 @@ export class PaymentProcessor {
    * The amount must be less than or equal to the remaining unfunded balance.
    */
   async payPartial(params: PartialPaymentParams): Promise<PaymentRecord> {
-    const { invoiceId, amount, tokenId, memo } = params;
+    const { invoiceId, amount, tokenId, memo, address } = params;
 
     const invoice = await this.client.getInvoice(invoiceId);
     const funded = invoice.fundedAmount ?? 0n;
@@ -164,6 +178,7 @@ export class PaymentProcessor {
       totalAmount: amount,
       createdAt: new Date().toISOString(),
       memo,
+      address,
     };
 
     this.history.set(record.id, record);
@@ -181,7 +196,7 @@ export class PaymentProcessor {
       this.history.set(record.id, { ...record });
     }
 
-    return record;
+    return this.cloneRecord(record);
   }
 
   // ── Multi-token payments ─────────────────────────────────────────────────
@@ -192,7 +207,7 @@ export class PaymentProcessor {
    * error is surfaced after partial completion.
    */
   async payMultiToken(params: MultiTokenPaymentParams): Promise<PaymentRecord[]> {
-    const { invoiceId, tokens, memo } = params;
+    const { invoiceId, tokens, memo, address } = params;
 
     if (tokens.length === 0) {
       throw new Error('At least one token amount is required for a multi-token payment');
@@ -214,6 +229,7 @@ export class PaymentProcessor {
         totalAmount: amount,
         createdAt: new Date().toISOString(),
         memo,
+        address,
       };
 
       this.history.set(record.id, record);
@@ -234,7 +250,7 @@ export class PaymentProcessor {
       records.push(record);
     }
 
-    return records;
+    return records.map((record) => this.cloneRecord(record));
   }
 
   // ── Payment scheduling ────────────────────────────────────────────────────
@@ -346,7 +362,9 @@ export class PaymentProcessor {
    */
   getScheduledPayments(status?: PaymentStatus): ScheduledPayment[] {
     const all = Array.from(this.scheduledPayments.values());
-    return status ? all.filter((p) => p.status === status) : all;
+    return (status ? all.filter((p) => p.status === status) : all).map((payment) =>
+      this.cloneScheduled(payment)
+    );
   }
 
   // ── Payment verification ──────────────────────────────────────────────────
@@ -384,7 +402,7 @@ export class PaymentProcessor {
       paidAmount: fundedOnChain,
       remainingAmount,
       isFullyPaid,
-      payments: invoicePayments,
+      payments: invoicePayments.map((record) => this.cloneRecord(record)),
       verifiedAt: new Date().toISOString(),
       issues,
     };
@@ -396,7 +414,11 @@ export class PaymentProcessor {
    * Return payment records filtered by the given options.
    */
   getPaymentHistory(options: PaymentHistoryOptions = {}): PaymentRecord[] {
-    let records = Array.from(this.history.values());
+    let records = Array.from(this.history.values()).map((record) => this.cloneRecord(record));
+
+    if (options.address !== undefined) {
+      records = records.filter((record) => record.address === options.address);
+    }
 
     if (options.invoiceId !== undefined) {
       records = records.filter((r) => r.invoiceId === options.invoiceId);
